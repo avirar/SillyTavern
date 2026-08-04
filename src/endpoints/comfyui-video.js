@@ -224,6 +224,7 @@ router.post('/upload', async (request, response) => {
 router.post('/generate', async (request, response) => {
     let wsClient = null;
     let finished = false;
+    let currentPromptId = null;
 
     const baseUrl = request.body.url;
 
@@ -250,7 +251,12 @@ router.post('/generate', async (request, response) => {
         request.socket.on('close', () => {
             if (!finished) {
                 const interruptUrl = new URL(urlJoin(baseUrl, '/interrupt'));
-                fetch(interruptUrl, { method: 'POST' }).catch(() => {});
+                const interruptBody = JSON.stringify(currentPromptId ? { prompt_id: currentPromptId } : {});
+                fetch(interruptUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: interruptBody,
+                }).catch(() => {});
                 if (wsClient) {
                     try { wsClient.close(); } catch {}
                 }
@@ -292,6 +298,7 @@ router.post('/generate', async (request, response) => {
 
         const promptData = await promptResult.json();
         const promptId = promptData.prompt_id;
+        currentPromptId = promptId;
 
         let item = null;
 
@@ -312,6 +319,14 @@ router.post('/generate', async (request, response) => {
 
                     if (msg.type === 'progress' && matches) {
                         sendSSE('progress', { value: d.value ?? 0, max: d.max ?? 0 });
+                    } else if (msg.type === 'progress_state' && matches) {
+                        const nodes = d.nodes || {};
+                        for (const nodeState of Object.values(nodes)) {
+                            if (nodeState.state === 'running' && nodeState.max > 0) {
+                                sendSSE('progress', { value: nodeState.value ?? 0, max: nodeState.max ?? 0 });
+                                break;
+                            }
+                        }
                     } else if (msg.type === 'execution_success' && matches) {
                         cleanup();
                         resolve();
