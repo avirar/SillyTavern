@@ -104,7 +104,16 @@ const app = express();
 app.use(helmet({
     contentSecurityPolicy: false,
 }));
-app.use(compression());
+app.use(compression({
+    filter: (req, res) => {
+        // Never compress SSE streams — gzip buffers output, which breaks
+        // real-time progress events (they'd be held until the buffer fills).
+        if ((res.getHeader('Content-Type') || '').includes('text/event-stream')) {
+            return false;
+        }
+        return compression.filter(req, res);
+    },
+}));
 app.use(responseTime());
 
 app.use(bodyParser.json({ limit: '500mb' }));

@@ -296,6 +296,7 @@ router.post('/generate', async (request, response) => {
                 });
             });
             wsConnected = true;
+            console.log('[ComfyUI-Video] WS connected, SID confirmed, clientId:', clientId);
         } catch (wsErr) {
             console.warn('[ComfyUI-Video] WebSocket unavailable, falling back to polling:', wsErr.message);
             wsClient = null;
@@ -318,6 +319,7 @@ router.post('/generate', async (request, response) => {
         const promptData = await promptResult.json();
         const promptId = promptData.prompt_id;
         currentPromptId = promptId;
+        console.log('[ComfyUI-Video] Prompt posted, promptId:', promptId);
 
         let item = null;
 
@@ -336,12 +338,18 @@ router.post('/generate', async (request, response) => {
                     const d = msg.data || {};
                     const matches = !d.prompt_id || d.prompt_id === promptId;
 
+                    if (msg.type === 'progress' || msg.type === 'progress_state') {
+                        console.log('[ComfyUI-Video] WS msg:', msg.type, 'pid:', String(d.prompt_id || '').slice(0, 8), 'expected:', String(promptId || '').slice(0, 8), 'match:', matches);
+                    }
+
                     if (msg.type === 'progress' && matches) {
+                        console.log('[ComfyUI-Video] SSE progress (old):', d.value, '/', d.max);
                         sendSSE('progress', { value: d.value ?? 0, max: d.max ?? 0 });
                     } else if (msg.type === 'progress_state' && matches) {
                         const nodes = d.nodes || {};
                         for (const nodeState of Object.values(nodes)) {
                             if (nodeState.state === 'running' && nodeState.max > 0) {
+                                console.log('[ComfyUI-Video] SSE progress (state):', nodeState.value, '/', nodeState.max, 'node:', nodeState.node_id);
                                 sendSSE('progress', { value: nodeState.value ?? 0, max: nodeState.max ?? 0 });
                                 break;
                             }
@@ -360,6 +368,7 @@ router.post('/generate', async (request, response) => {
 
                 wsClient.on('error', (err) => { cleanup(); reject(err); });
                 wsClient.on('close', () => {
+                    console.log('[ComfyUI-Video] WS closed, finished:', finished);
                     if (!finished) { cleanup(); reject(new Error('WebSocket closed unexpectedly')); }
                 });
             });
