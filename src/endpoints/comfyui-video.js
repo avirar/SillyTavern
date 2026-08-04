@@ -271,10 +271,29 @@ router.post('/generate', async (request, response) => {
         let wsConnected = false;
         try {
             wsClient = new WebSocket(wsUrl.href);
+            // Wait for open AND the SID registration message from SwarmUI/ComfyUI.
+            // The SID message confirms the backend WS is fully connected and
+            // self.sockets[clientId] is registered — without it, send_sync
+            // with our clientId silently drops progress events.
             await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('WS connect timeout')), 5000);
-                wsClient.once('open', () => { clearTimeout(timer); resolve(); });
-                wsClient.once('error', (err) => { clearTimeout(timer); reject(err); });
+                const timer = setTimeout(() => reject(new Error('WS connect timeout')), 8000);
+                const fallback = setTimeout(() => { clearTimeout(timer); resolve(); }, 3000);
+                wsClient.once('open', () => { /* wait for SID below */ });
+                wsClient.once('message', (raw) => {
+                    try {
+                        const msg = JSON.parse(raw.toString());
+                        if (msg.data?.sid || msg.type === 'status') {
+                            clearTimeout(fallback);
+                            clearTimeout(timer);
+                            resolve();
+                        }
+                    } catch {}
+                });
+                wsClient.once('error', (err) => {
+                    clearTimeout(timer);
+                    clearTimeout(fallback);
+                    reject(err);
+                });
             });
             wsConnected = true;
         } catch (wsErr) {
