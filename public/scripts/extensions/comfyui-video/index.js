@@ -352,6 +352,12 @@ function migrateSettings() {
     if (s.loraLow === undefined) {
         s.loraLow = '';
     }
+    if (s.unet === undefined) {
+        s.unet = s.unetH3 || s.unetHigh || 'minimax_h3_fl2va_pruned_fp8_scaled.safetensors';
+    }
+    if (s.useSplitUnet === undefined) {
+        s.useSplitUnet = false;
+    }
     if (s.promptPrefix === undefined) {
         s.promptPrefix = '';
     }
@@ -501,8 +507,10 @@ async function generateVideo(imageBase64, prompt, negativePrompt, settings) {
     const scheduler = settings.scheduler ?? 'normal';
     const useLora = settings.useLora ?? false;
     const loraWeight = settings.loraWeight ?? 0.9;
-    const unetHigh = settings.unetHigh || 'wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors';
-    const unetLow = settings.unetLow || 'wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors';
+    const mainUnet = settings.unet || settings.unetH3 || settings.unetHigh || 'minimax_h3_fl2va_pruned_fp8_scaled.safetensors';
+    const useSplitUnet = settings.useSplitUnet === true;
+    const unetHigh = useSplitUnet ? (settings.unetHigh || mainUnet) : mainUnet;
+    const unetLow = useSplitUnet ? (settings.unetLow || settings.unetHigh || mainUnet) : mainUnet;
     const textEncoder = settings.textEncoder || 'umt5_xxl_fp8_e4m3fn_scaled.safetensors';
     const vae = settings.vae || 'Wan2_1_VAE_bf16.safetensors';
     const loraHigh = settings.loraHigh || '';
@@ -515,10 +523,11 @@ async function generateVideo(imageBase64, prompt, negativePrompt, settings) {
     workflow = workflow.replaceAll('"%vae%"', JSON.stringify(vae));
     workflow = workflow.replaceAll('"%unet_high%"', JSON.stringify(unetHigh));
     workflow = workflow.replaceAll('"%unet_low%"', JSON.stringify(unetLow));
+    workflow = workflow.replaceAll('"%unet%"', JSON.stringify(mainUnet));
     workflow = workflow.replaceAll('"%sampler_high%"', JSON.stringify(samplerHigh));
     workflow = workflow.replaceAll('"%sampler_low%"', JSON.stringify(samplerLow));
     workflow = workflow.replaceAll('"%scheduler%"', JSON.stringify(scheduler));
-        let resolvedSageMode = settings.sageAttnMode || 'auto';
+    let resolvedSageMode = settings.sageAttnMode || 'auto';
     if (settings.useSageAttn === false || resolvedSageMode === 'sdpa') {
         resolvedSageMode = 'disabled';
     }
@@ -609,34 +618,42 @@ jQuery(async function () {
         });
 
         function populateModelDropdowns(models) {
-            const unetHighSelect = $('#cv_unet_high');
+            const unetSelect = $('#cv_unet');
             const unetLowSelect = $('#cv_unet_low');
             const textEncSelect = $('#cv_text_encoder');
             const vaeSelect = $('#cv_vae');
             const loraHighSelect = $('#cv_lora_high');
             const loraLowSelect = $('#cv_lora_low');
 
-            unetHighSelect.empty();
+            unetSelect.empty();
             unetLowSelect.empty();
             textEncSelect.empty();
             vaeSelect.empty();
             loraHighSelect.empty();
             loraLowSelect.empty();
 
-            unetHighSelect.append($('<option value="">Auto-detect</option>'));
+            const appendModelOptions = (select, list) => {
+                if (!Array.isArray(list) || list.length === 0) {
+                    return;
+                }
+                list.forEach(item => {
+                    if (typeof item === 'string') {
+                        select.append($(`<option value="${item}">${item}</option>`));
+                    } else {
+                        select.append($(`<option value="${item.value}">${item.text || item.value}</option>`));
+                    }
+                });
+            };
+
+            unetSelect.append($('<option value="">Auto-detect</option>'));
             unetLowSelect.append($('<option value="">Auto-detect</option>'));
             textEncSelect.append($('<option value="">Auto (UMT5 preferred)</option>'));
             vaeSelect.append($('<option value="">Default</option>'));
             loraHighSelect.append($('<option value="">None</option>'));
             loraLowSelect.append($('<option value="">None</option>'));
 
-            if (models.unets && models.unets.length > 0) {
-                models.unets.forEach(modelName => {
-                    const option = $(`<option value="${modelName}">${modelName}</option>`);
-                    unetHighSelect.append(option);
-                    unetLowSelect.append(option.clone());
-                });
-            }
+            appendModelOptions(unetSelect, models.unets);
+            appendModelOptions(unetLowSelect, models.unets);
 
             if (models.textEncoders && models.textEncoders.length > 0) {
                 models.textEncoders.forEach(encoderName => {
@@ -658,15 +675,15 @@ jQuery(async function () {
                 });
             }
 
-            unetHighSelect.val(settings.unetHigh || '');
+            unetSelect.val(settings.unet || settings.unetHigh || '');
             unetLowSelect.val(settings.unetLow || '');
             textEncSelect.val(settings.textEncoder || '');
             vaeSelect.val(settings.vae || '');
             loraHighSelect.val(settings.loraHigh || '');
             loraLowSelect.val(settings.loraLow || '');
 
-            unetHighSelect.on('change', function () {
-                settings.unetHigh = $(this).val();
+            unetSelect.on('change', function () {
+                settings.unet = $(this).val();
                 saveSettingsDebounced();
             });
             unetLowSelect.on('change', function () {
@@ -689,6 +706,26 @@ jQuery(async function () {
                 settings.loraLow = $(this).val();
                 saveSettingsDebounced();
             });
+
+            const splitControls = [
+                '#cv_unet_low',
+                '#cv_split_point',
+                '#cv_split_point_value',
+                '#cv_cfg_high',
+                '#cv_cfg_high_value',
+                '#cv_cfg_low',
+                '#cv_cfg_low_value',
+            ];
+            const applySplitState = (split) => {
+                splitControls.forEach(sel => $(sel).prop('disabled', !split));
+            };
+
+            $('#cv_use_split_unet').prop('checked', settings.useSplitUnet === true).on('change', function () {
+                settings.useSplitUnet = $(this).is(':checked');
+                applySplitState(settings.useSplitUnet);
+                saveSettingsDebounced();
+            });
+            applySplitState(settings.useSplitUnet === true);
         }
 
         function setupSliderSync(sliderId, numberId, callback) {
