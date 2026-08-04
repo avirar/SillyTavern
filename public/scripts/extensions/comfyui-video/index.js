@@ -353,7 +353,7 @@ function migrateSettings() {
         s.loraLow = '';
     }
     if (s.unet === undefined) {
-        s.unet = s.unetH3 || s.unetHigh || 'minimax_h3_fl2va_pruned_fp8_scaled.safetensors';
+        s.unet = s.unetH3 || s.unetHigh || 'minimax_h3_fl2va_pruned_int8_convrot.safetensors';
     }
     if (s.useSplitUnet === undefined) {
         s.useSplitUnet = false;
@@ -507,7 +507,7 @@ async function generateVideo(imageBase64, prompt, negativePrompt, settings) {
     const scheduler = settings.scheduler ?? 'normal';
     const useLora = settings.useLora ?? false;
     const loraWeight = settings.loraWeight ?? 0.9;
-    const mainUnet = settings.unet || settings.unetH3 || settings.unetHigh || 'minimax_h3_fl2va_pruned_fp8_scaled.safetensors';
+    const mainUnet = settings.unet || settings.unetH3 || settings.unetHigh || 'minimax_h3_fl2va_pruned_int8_convrot.safetensors';
     const useSplitUnet = settings.useSplitUnet === true;
     const unetHigh = useSplitUnet ? (settings.unetHigh || mainUnet) : mainUnet;
     const unetLow = useSplitUnet ? (settings.unetLow || settings.unetHigh || mainUnet) : mainUnet;
@@ -709,12 +709,7 @@ jQuery(async function () {
 
             const splitControls = [
                 '#cv_unet_low',
-                '#cv_split_point',
-                '#cv_split_point_value',
-                '#cv_cfg_high',
-                '#cv_cfg_high_value',
-                '#cv_cfg_low',
-                '#cv_cfg_low_value',
+                '#cv_lora_low',
             ];
             const applySplitState = (split) => {
                 splitControls.forEach(sel => $(sel).prop('disabled', !split));
