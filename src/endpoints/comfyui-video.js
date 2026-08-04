@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import fetch from 'node-fetch';
+import WebSocket from 'ws';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import urlJoin from 'url-join';
@@ -122,14 +123,25 @@ router.post('/unets', async (request, response) => {
             console.warn('[ComfyUI-Video] UNETs - no URL provided, returning empty list');
             return response.send([]);
         }
-        const url = new URL(urlJoin(request.body.url, '/models/diffusion_models'));
+        const url = new URL(urlJoin(request.body.url, '/object_info'));
         const result = await fetch(url);
         if (!result.ok) {
             throw new Error('Failed to list UNETs from ComfyUI.');
         }
-        const models = await result.json();
-        const unets = models.filter(m => m.toLowerCase().includes('wan'));
-        return response.send(unets);
+        /** @type {any} */
+        const data = await result.json();
+
+        const ckpts = (data.CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0] || []).map(it => ({ value: it, text: `Checkpoint: ${it}` }));
+        const unets = (data.UNETLoader?.input?.required?.unet_name?.[0] || []).map(it => ({ value: it, text: `UNet: ${it}` }));
+
+        // load list of GGUF unets from diffusion_models if the loader node is available
+        const ggufs = (data.UnetLoaderGGUF?.input?.required?.unet_name?.[0] || []).map(it => ({ value: it, text: `GGUF: ${it}` }));
+        const models = [...ckpts, ...unets, ...ggufs];
+
+        // make the display names of the models somewhat presentable
+        models.forEach(it => it.text = it.text.replace(/\.[^.]*$/, '').replace(/_/g, ' '));
+
+        return response.send(models);
     } catch (error) {
         console.error('ComfyUI UNET list error:', error);
         response.status(500).send(error.message);
@@ -210,49 +222,150 @@ router.post('/upload', async (request, response) => {
 });
 
 router.post('/generate', async (request, response) => {
-    let item;
-    try {
-        const url = new URL(urlJoin(request.body.url, '/prompt'));
+    let wsClient = null;
+    let finished = false;
 
+    const baseUrl = request.body.url;
+
+    const sendSSE = (event, data) => {
+        if (!response.writableEnded) {
+            response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        }
+    };
+
+    try {
+        const promptUrl = new URL(urlJoin(baseUrl, '/prompt'));
+        const clientId = crypto.randomUUID();
+
+        // SSE headers
+        response.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
+        });
+
+        // Client abort / stop → interrupt ComfyUI + close WS
         request.socket.removeAllListeners('close');
-        request.socket.on('close', function () {
-            if (!response.writableEnded && !item) {
-                const interruptUrl = new URL(urlJoin(request.body.url, '/interrupt'));
-                fetch(interruptUrl, { method: 'POST' });
+        request.socket.on('close', () => {
+            if (!finished) {
+                const interruptUrl = new URL(urlJoin(baseUrl, '/interrupt'));
+                fetch(interruptUrl, { method: 'POST' }).catch(() => {});
+                if (wsClient) {
+                    try { wsClient.close(); } catch {}
+                }
             }
         });
 
-        const promptResult = await fetch(url, {
+        // Try opening a WebSocket for live progress events
+        const wsUrl = new URL(urlJoin(baseUrl, '/ws'));
+        wsUrl.protocol = baseUrl.startsWith('https') ? 'wss:' : 'ws:';
+        wsUrl.searchParams.set('clientId', clientId);
+
+        let wsConnected = false;
+        try {
+            wsClient = new WebSocket(wsUrl.href);
+            await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error('WS connect timeout')), 5000);
+                wsClient.once('open', () => { clearTimeout(timer); resolve(); });
+                wsClient.once('error', (err) => { clearTimeout(timer); reject(err); });
+            });
+            wsConnected = true;
+        } catch (wsErr) {
+            console.warn('[ComfyUI-Video] WebSocket unavailable, falling back to polling:', wsErr.message);
+            wsClient = null;
+        }
+
+        // Inject client_id into prompt body
+        const promptBody = JSON.parse(request.body.prompt);
+        promptBody.client_id = clientId;
+
+        const promptResult = await fetch(promptUrl, {
             method: 'POST',
-            body: request.body.prompt,
+            body: JSON.stringify(promptBody),
         });
         if (!promptResult.ok) {
             const text = await promptResult.text();
-            throw new Error('ComfyUI returned an error.', { cause: tryParse(text) });
+            sendSSE('error', { message: 'ComfyUI returned an error.', cause: tryParse(text) });
+            return response.end();
         }
 
-        const data = await promptResult.json();
-        const id = data.prompt_id;
-        const historyUrl = new URL(urlJoin(request.body.url, '/history'));
+        const promptData = await promptResult.json();
+        const promptId = promptData.prompt_id;
 
-        while (true) {
-            const result = await fetch(historyUrl);
-            if (!result.ok) {
-                throw new Error('ComfyUI returned an error.');
+        let item = null;
+
+        if (wsConnected && wsClient) {
+            // --- WebSocket path: stream progress, wait for completion ---
+            await new Promise((resolve, reject) => {
+                const cleanup = () => {
+                    wsClient.removeAllListeners('message');
+                    wsClient.removeAllListeners('error');
+                    wsClient.removeAllListeners('close');
+                };
+
+                wsClient.on('message', (raw) => {
+                    let msg;
+                    try { msg = JSON.parse(raw.toString()); } catch { return; }
+                    const d = msg.data || {};
+                    const matches = !d.prompt_id || d.prompt_id === promptId;
+
+                    if (msg.type === 'progress' && matches) {
+                        sendSSE('progress', { value: d.value ?? 0, max: d.max ?? 0 });
+                    } else if (msg.type === 'execution_success' && matches) {
+                        cleanup();
+                        resolve();
+                    } else if (msg.type === 'execution_error' && matches) {
+                        cleanup();
+                        reject(new Error('ComfyUI execution error'));
+                    } else if (msg.type === 'execution_interrupted' && matches) {
+                        cleanup();
+                        reject(new Error('ComfyUI execution interrupted'));
+                    }
+                });
+
+                wsClient.on('error', (err) => { cleanup(); reject(err); });
+                wsClient.on('close', () => {
+                    if (!finished) { cleanup(); reject(new Error('WebSocket closed unexpectedly')); }
+                });
+            });
+
+            // Fetch the result from history
+            const historyUrl = new URL(urlJoin(baseUrl, `/history/${promptId}`));
+            for (let attempt = 0; attempt < 10 && !item; attempt++) {
+                const result = await fetch(historyUrl);
+                if (result.ok) {
+                    const history = await result.json();
+                    item = history[promptId];
+                }
+                if (!item) await delay(300);
             }
-            const history = await result.json();
-            item = history[id];
-            if (item) break;
-            await delay(500);
+        } else {
+            // --- Fallback path: poll /history (no progress events) ---
+            const historyUrl = new URL(urlJoin(baseUrl, `/history/${promptId}`));
+            while (!item) {
+                const result = await fetch(historyUrl);
+                if (!result.ok) throw new Error('ComfyUI returned an error.');
+                const history = await result.json();
+                item = history[promptId];
+                if (item) break;
+                await delay(500);
+            }
         }
 
-        if (item.status.status_str === 'error') {
+        if (!item) {
+            sendSSE('error', { message: 'ComfyUI did not return a result.' });
+            return response.end();
+        }
+
+        if (item.status?.status_str === 'error') {
             const errorMessages = item.status?.messages
                 ?.filter(it => it[0] === 'execution_error')
                 .map(it => it[1])
                 .map(it => `${it.node_type} [${it.node_id}] ${it.exception_type}: ${it.exception_message}`)
                 .join('\n') || '';
-            throw new Error(`ComfyUI generation did not succeed.\n\n${errorMessages}`.trim());
+            sendSSE('error', { message: `ComfyUI generation did not succeed.\n\n${errorMessages}`.trim() });
+            return response.end();
         }
 
         let videoInfo = null;
@@ -268,20 +381,35 @@ router.post('/generate', async (request, response) => {
         }
 
         if (!videoInfo) {
-            throw new Error('ComfyUI did not return any video outputs.');
+            sendSSE('error', { message: 'ComfyUI did not return any video outputs.' });
+            return response.end();
         }
 
-        const videoUrl = new URL(urlJoin(request.body.url, '/view'));
+        const videoUrl = new URL(urlJoin(baseUrl, '/view'));
         videoUrl.search = `?filename=${videoInfo.filename}&subfolder=${videoInfo.subfolder}&type=${videoInfo.type}`;
         const videoResponse = await fetch(videoUrl);
         if (!videoResponse.ok) {
-            throw new Error('Failed to fetch video from ComfyUI.');
+            sendSSE('error', { message: 'Failed to fetch video from ComfyUI.' });
+            return response.end();
         }
+
+        finished = true;
+
         const format = path.extname(videoInfo.filename).slice(1).toLowerCase() || 'mp4';
         const videoBuffer = await videoResponse.arrayBuffer();
-        return response.send({ format, data: Buffer.from(videoBuffer).toString('base64') });
+        sendSSE('done', { format, data: Buffer.from(videoBuffer).toString('base64') });
+        response.end();
     } catch (error) {
-        console.error('ComfyUI video error:', error);
-        response.status(500).send(error.message);
+        console.error('[ComfyUI-Video] generation error:', error);
+        if (!response.headersSent) {
+            response.status(500).send(error.message);
+        } else if (!response.writableEnded) {
+            sendSSE('error', { message: error.message });
+            response.end();
+        }
+    } finally {
+        if (wsClient) {
+            try { wsClient.close(); } catch {}
+        }
     }
 });

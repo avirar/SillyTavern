@@ -54,6 +54,37 @@
     color: color-mix(in srgb, currentColor 40%, #e74c3c 60%);
 }
 
+/* Progress bar variant: stack message row + bar vertically */
+.action-loader-toast.has-progress {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+}
+
+.action-loader-toast-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+}
+
+.action-loader-progress {
+    width: 100%;
+    min-width: 200px;
+    height: 6px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);
+    overflow: hidden;
+}
+
+.action-loader-progress-bar {
+    width: 0%;
+    height: 100%;
+    border-radius: 3px;
+    background: var(--SmartThemeQuoteColor, #6c5ce7);
+    transition: width 0.15s ease;
+}
+
 /* Splash screen styles for branded loading */
 #loader.splash-screen {
     display: flex;

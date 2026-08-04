@@ -37,6 +37,7 @@ export const ActionLoaderToastMode = {
  * @property {string} [message='Generating...'] - The message to display in the toast
  * @property {string} [title] - Optional title for the toast notification
  * @property {string} [stopTooltip='Stop'] - Tooltip text for the stop button
+ * @property {boolean} [progress=false] - Whether to show an inline progress bar in the toast
  * @property {HTMLElement|string|null} [overlayContent=null] - Custom content for the overlay (replaces default spinner)
  * @property {(() => void)|null} [onStop=null] - Custom stop handler. If null, calls `stopGeneration()`
  * @property {(() => void)|null} [onHide=null] - Custom hide handler. Called when the loader is hidden (not stopped).
@@ -101,6 +102,12 @@ export class ActionLoaderHandle {
     /** @type {boolean} Whether this loader blocks the UI with an overlay */
     #blocking = true;
 
+    /** @type {boolean} Whether this loader shows a progress bar */
+    #progress = false;
+
+    /** @type {HTMLElement|null} The progress bar fill element */
+    #progressBar = null;
+
     /** @type {boolean} Whether this handle has been disposed */
     #disposed = false;
 
@@ -113,6 +120,7 @@ export class ActionLoaderHandle {
      * @param {string} [options.message='Generating...'] - Message to display in the toast
      * @param {string} [options.title] - Title for the toast notification
      * @param {string} [options.stopTooltip='Stop'] - Tooltip for the stop button
+     * @param {boolean} [options.progress=false] - Whether to show an inline progress bar
      * @param {boolean} [options.predisposed=false] - Whether this handle is already disposed (for special use)
      * @param {HTMLElement|string|null} [options.overlayContent] - Custom content for the overlay (replaces default spinner)
      * @param {(() => void)|null} [options.onStop] - Custom stop handler
@@ -125,6 +133,7 @@ export class ActionLoaderHandle {
         message = t`Generating...`,
         title = '',
         stopTooltip = t`Stop`,
+        progress = false,
         overlayContent = null,
         onStop = null,
         onHide = null,
@@ -138,6 +147,7 @@ export class ActionLoaderHandle {
         this.#id = generateLoaderId();
         this.#slug = slug;
         this.#blocking = blocking;
+        this.#progress = progress;
         this.#onStop = onStop;
         this.#onHide = onHide;
 
@@ -177,10 +187,20 @@ export class ActionLoaderHandle {
         toastContent.dataset.loaderId = this.#id;
         toastContent.dataset.blocking = this.#blocking.toString();
 
+        // When a progress bar is shown, wrap the message+stop in a row and add the bar below
+        let messageContainer = toastContent;
+
+        if (this.#progress) {
+            toastContent.classList.add('has-progress');
+            messageContainer = document.createElement('div');
+            messageContainer.className = 'action-loader-toast-row';
+            toastContent.appendChild(messageContainer);
+        }
+
         const messageSpan = document.createElement('span');
         messageSpan.className = 'action-loader-message';
         messageSpan.textContent = message;
-        toastContent.appendChild(messageSpan);
+        messageContainer.appendChild(messageSpan);
 
         // Add stop button if mode is STOPPABLE
         if (toastMode === ActionLoaderToastMode.STOPPABLE) {
@@ -192,7 +212,17 @@ export class ActionLoaderHandle {
                 e.stopPropagation();
                 this.stop();
             });
-            toastContent.appendChild(stopButton);
+            messageContainer.appendChild(stopButton);
+        }
+
+        if (this.#progress) {
+            const progressTrack = document.createElement('div');
+            progressTrack.className = 'action-loader-progress';
+            const progressBar = document.createElement('div');
+            progressBar.className = 'action-loader-progress-bar';
+            progressTrack.appendChild(progressBar);
+            toastContent.appendChild(progressTrack);
+            this.#progressBar = progressBar;
         }
 
         // Show toast with no timeout (sticky)
@@ -260,6 +290,18 @@ export class ActionLoaderHandle {
      */
     get isBlocking() {
         return this.#blocking;
+    }
+
+    /**
+     * Updates the progress bar fill.
+     * @param {number} value - Current progress value (0 to max)
+     * @param {number} max - Maximum value. If <= 0, bar resets to 0%.
+     */
+    setProgress(value, max) {
+        if (this.#disposed || !this.#progressBar) return;
+        const pct = (typeof max === 'number' && max > 0) ? Math.min(100, Math.max(0, (value / max) * 100)) : 0;
+        this.#progressBar.style.width = `${pct}%`;
+        this.#progressBar.dataset.progress = pct.toFixed(1);
     }
 
     /**

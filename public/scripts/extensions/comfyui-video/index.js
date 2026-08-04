@@ -18,6 +18,7 @@ import { getMessageTimeStamp } from '../../RossAscends-mods.js';
 import { debounce_timeout, MEDIA_DISPLAY, MEDIA_TYPE, MEDIA_SOURCE, SCROLL_BEHAVIOR } from '../../constants.js';
 import { getMultimodalCaption } from '../shared.js';
 import { callGenericPopup, Popup, POPUP_TYPE } from '../../popup.js';
+import { ActionLoaderHandle, loader } from '../../action-loader.js';
 export { MODULE_NAME };
 
 const MODULE_NAME = 'comfyui-video';
@@ -459,7 +460,7 @@ async function generateVideoPromptFromChat(instruction, duration) {
     return reply.trim();
 }
 
-async function generateVideo(imageBase64, prompt, negativePrompt, settings) {
+async function generateVideo(imageBase64, prompt, negativePrompt, settings, { onProgress, signal } = {}) {
     const url = await getComfyUrl();
     if (!url) throw new Error('ComfyUI URL not configured.');
 
@@ -563,6 +564,7 @@ async function generateVideo(imageBase64, prompt, negativePrompt, settings) {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify({ url, prompt: JSON.stringify({ prompt: JSON.parse(workflow) }) }),
+        signal,
     });
 
     if (!response.ok) {
@@ -570,9 +572,47 @@ async function generateVideo(imageBase64, prompt, negativePrompt, settings) {
         throw new Error(text || 'Video generation failed.');
     }
 
-    const data = await response.json();
-    if (!data.data) throw new Error('No video returned from generation.');
-    return data;
+    // Read SSE stream: progress events + final done event
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        // Parse complete SSE events (separated by \n\n)
+        let idx;
+        while ((idx = buffer.indexOf('\n\n')) >= 0) {
+            const rawEvent = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+
+            let eventType = 'message';
+            let dataStr = '';
+            for (const line of rawEvent.split('\n')) {
+                if (line.startsWith('event:')) {
+                    eventType = line.slice(6).trim();
+                } else if (line.startsWith('data:')) {
+                    dataStr += line.slice(5).trim();
+                }
+            }
+
+            if (!dataStr) continue;
+            const data = JSON.parse(dataStr);
+
+            if (eventType === 'progress') {
+                if (onProgress) onProgress(data.value ?? 0, data.max ?? 0);
+            } else if (eventType === 'done') {
+                if (!data.data) throw new Error('No video returned from generation.');
+                return data;
+            } else if (eventType === 'error') {
+                throw new Error(data.message || 'Video generation failed.');
+            }
+        }
+    }
+
+    throw new Error('Connection closed before video finished.');
 }
 
 jQuery(async function () {
@@ -921,28 +961,54 @@ jQuery(async function () {
             const finalPrompt = (promptPrefix ? promptPrefix + '\n' : '') + (settings.prompt || prompt || 'high quality, smooth motion, cinematic');
             const finalNegative = (settings.negativePrompt || negativePrompt || 'blurry, distorted, low quality, artifacts').trim();
 
-            const result = await generateVideo(imageBase64, finalPrompt, finalNegative, settings);
+            const abortController = new AbortController();
+            let loaderHandle = ActionLoaderHandle.EMPTY;
 
-            const videoFilename = `comfyui_video_${Date.now()}`;
-            const videoPath = await saveBase64AsFile(result.data, videoFilename, videoFilename, result.format);
-            const videoAttachment = {
-                url: videoPath,
-                type: MEDIA_TYPE.VIDEO,
-                source: MEDIA_SOURCE.GENERATED,
-                title: finalPrompt || 'ComfyUI video',
-                negative: finalNegative || '',
-            };
-            if (!Array.isArray(data.extra.media)) {
-                data.extra.media = [];
-            }
-            data.extra.media.push(videoAttachment);
-            data.extra.media_index = data.extra.media.length - 1;
-            data.extra.inline_image = false;
-            appendMediaToMessage(data, messageBlock, SCROLL_BEHAVIOR.KEEP);
             try {
-                await getContext().saveChat();
-            } catch (saveError) {
-                console.warn('Failed to save chat:', saveError);
+                loaderHandle = loader.show({
+                    blocking: false,
+                    slug: 'comfyui-video-generation',
+                    title: 'Video Generation',
+                    message: 'Generating video...',
+                    progress: true,
+                    onStop: () => abortController.abort('Aborted by user'),
+                });
+
+                const result = await generateVideo(imageBase64, finalPrompt, finalNegative, settings, {
+                    onProgress: (value, max) => loaderHandle.setProgress(value, max),
+                    signal: abortController.signal,
+                });
+
+                const videoFilename = `comfyui_video_${Date.now()}`;
+                const videoPath = await saveBase64AsFile(result.data, videoFilename, videoFilename, result.format);
+                const videoAttachment = {
+                    url: videoPath,
+                    type: MEDIA_TYPE.VIDEO,
+                    source: MEDIA_SOURCE.GENERATED,
+                    title: finalPrompt || 'ComfyUI video',
+                    negative: finalNegative || '',
+                };
+                if (!Array.isArray(data.extra.media)) {
+                    data.extra.media = [];
+                }
+                data.extra.media.push(videoAttachment);
+                data.extra.media_index = data.extra.media.length - 1;
+                data.extra.inline_image = false;
+                appendMediaToMessage(data, messageBlock, SCROLL_BEHAVIOR.KEEP);
+                try {
+                    await getContext().saveChat();
+                } catch (saveError) {
+                    console.warn('Failed to save chat:', saveError);
+                }
+            } catch (genErr) {
+                if (abortController.signal.aborted) {
+                    console.log('[ComfyUI-Video] Generation stopped by user');
+                    toastr.info('Video generation stopped.', 'Video Generation');
+                } else {
+                    throw genErr;
+                }
+            } finally {
+                await loaderHandle.hide();
             }
         } catch (e) {
             console.error('Video generation failed', e);
